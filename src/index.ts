@@ -1,0 +1,945 @@
+#!/usr/bin/env node
+
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import {
+  CallToolRequestSchema,
+  ListToolsRequestSchema,
+} from "@modelcontextprotocol/sdk/types.js";
+import { chromium, BrowserContext, Page } from "playwright-core";
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+type ToolContent = any;
+type ToolResult = any;
+
+type PendingConfirmation = {
+  tool: string;
+  args: Record<string, unknown>;
+};
+
+const SERVER_NAME = "hermes-chrome-mcp";
+const SERVER_VERSION = "0.1.0";
+
+const SUPERVISED = process.env.SUPERVISED !== "false";
+
+const DANGEROUS_TOOLS = new Set<string>([
+  "browser.click",
+  "browser.type",
+  "browser.press",
+  "browser.close",
+]);
+
+const pendingConfirmations = new Map<string, PendingConfirmation>();
+
+let context: BrowserContext | null = null;
+let page: Page | null = null;
+
+const elementMap = new Map<number, string>();
+let nextElementId = 1;
+
+const TOOLS: any[] = [
+  {
+    name: "browser.start",
+    description:
+      "Start Chrome using the configured Chrome profile. Close Chrome first if using the real profile.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: [],
+    },
+  },
+  {
+    name: "browser.open",
+    description: "Alias for browser.start.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: [],
+    },
+  },
+  {
+    name: "browser.goto",
+    description: "Navigate the current browser tab to a URL.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description: "http or https URL",
+        },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "browser.snapshot",
+    description:
+      "Get a simplified snapshot of interactive page elements with IDs. Use these IDs for clicking and typing.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: [],
+    },
+  },
+  {
+    name: "browser.screenshot",
+    description: "Take a PNG screenshot of the current page.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        full_page: {
+          type: "boolean",
+          description: "Capture full scrollable page instead of viewport.",
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    name: "browser.click",
+    description: "Click an element by ID from browser.snapshot.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        element_id: {
+          type: "number",
+          description: "Element ID from browser.snapshot",
+        },
+        confirm_id: {
+          type: "string",
+          description: "Confirmation ID returned by a previous supervised call.",
+        },
+      },
+      required: ["element_id"],
+    },
+  },
+  {
+    name: "browser.type",
+    description: "Type text into an element by ID from browser.snapshot.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        element_id: {
+          type: "number",
+          description: "Element ID from browser.snapshot",
+        },
+        text: {
+          type: "string",
+          description: "Text to type",
+        },
+        confirm_id: {
+          type: "string",
+          description: "Confirmation ID returned by a previous supervised call.",
+        },
+      },
+      required: ["element_id", "text"],
+    },
+  },
+  {
+    name: "browser.press",
+    description: "Press a keyboard key, for example Enter, Tab, Escape.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        key: {
+          type: "string",
+          description: "Keyboard key name",
+        },
+        confirm_id: {
+          type: "string",
+          description: "Confirmation ID returned by a previous supervised call.",
+        },
+      },
+      required: ["key"],
+    },
+  },
+  {
+    name: "browser.scroll",
+    description: "Scroll the current page.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        direction: {
+          type: "string",
+          enum: ["up", "down", "left", "right"],
+        },
+        amount: {
+          type: "number",
+          description: "Pixels to scroll. Default 700.",
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    name: "browser.wait",
+    description: "Wait for a number of milliseconds.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ms: {
+          type: "number",
+          description: "Milliseconds to wait. Default 1000.",
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    name: "browser.extract",
+    description: "Extract page content.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        mode: {
+          type: "string",
+          enum: ["text", "title", "url", "html", "links"],
+          description: "What to extract. Default text.",
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    name: "browser.tabs",
+    description: "List, open, or switch browser tabs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["list", "open", "switch"],
+        },
+        url: {
+          type: "string",
+          description: "URL to open when action is open.",
+        },
+        index: {
+          type: "number",
+          description: "Tab index when action is switch.",
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    name: "browser.close",
+    description: "Close the browser.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        confirm_id: {
+          type: "string",
+          description: "Confirmation ID returned by a previous supervised call.",
+        },
+      },
+      required: [],
+    },
+  },
+];
+
+function textResult(text: string): ToolResult {
+  return {
+    content: [
+      {
+        type: "text",
+        text,
+      },
+    ],
+  };
+}
+
+function errorResult(text: string): ToolResult {
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text,
+      },
+    ],
+  };
+}
+
+function jsonResult(value: unknown): ToolResult {
+  return textResult(JSON.stringify(value, null, 2));
+}
+
+function imageResult(base64: string, caption?: string): ToolResult {
+  const content: ToolContent[] = [];
+
+  if (caption) {
+    content.push({
+      type: "text",
+      text: caption,
+    });
+  }
+
+  content.push({
+    type: "image",
+    data: base64,
+    mimeType: "image/png",
+  });
+
+  return {
+    content,
+  };
+}
+
+function getDefaultChromeUserDataDir(): string {
+  const localAppData =
+    process.env.LOCALAPPDATA ||
+    path.join(process.env.USERPROFILE || "C:\\Users\\Default", "AppData", "Local");
+
+  return path.join(localAppData, "Google", "Chrome", "User Data");
+}
+
+function getAllowedDomains(): string[] {
+  return (process.env.ALLOWED_DOMAINS || "")
+    .split(",")
+    .map((domain) => domain.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function assertAllowedUrl(rawUrl: string): void {
+  let url: URL;
+
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid URL: ${rawUrl}`);
+  }
+
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error(`Only http and https URLs are allowed: ${rawUrl}`);
+  }
+
+  const allowedDomains = getAllowedDomains();
+
+  if (allowedDomains.length === 0) {
+    return;
+  }
+
+  const hostname = url.hostname.toLowerCase();
+
+  const allowed = allowedDomains.some((domain) => {
+    return hostname === domain || hostname.endsWith(`.${domain}`);
+  });
+
+  if (!allowed) {
+    throw new Error(
+      `Domain not allowed: ${hostname}. Allowed domains: ${allowedDomains.join(", ")}`
+    );
+  }
+}
+
+async function startBrowser(): Promise<string> {
+  if (context) {
+    return "Browser is already started.";
+  }
+
+  const userDataDir =
+    process.env.CHROME_USER_DATA_DIR && process.env.CHROME_USER_DATA_DIR.trim().length > 0
+      ? process.env.CHROME_USER_DATA_DIR.trim()
+      : getDefaultChromeUserDataDir();
+
+  const profileDirectory =
+    process.env.CHROME_PROFILE_DIRECTORY && process.env.CHROME_PROFILE_DIRECTORY.trim().length > 0
+      ? process.env.CHROME_PROFILE_DIRECTORY.trim()
+      : "Default";
+
+  const executablePath =
+    process.env.CHROME_EXECUTABLE_PATH && process.env.CHROME_EXECUTABLE_PATH.trim().length > 0
+      ? process.env.CHROME_EXECUTABLE_PATH.trim()
+      : undefined;
+
+  const headless = process.env.HEADLESS === "true";
+
+  if (!fs.existsSync(userDataDir)) {
+    throw new Error(
+      `Chrome user data directory not found: ${userDataDir}\n` +
+        `Set CHROME_USER_DATA_DIR to your Chrome User Data folder.`
+    );
+  }
+
+  try {
+    context = await chromium.launchPersistentContext(userDataDir, {
+      channel: "chrome",
+      headless,
+      executablePath,
+      args: [
+        `--profile-directory=${profileDirectory}`,
+        "--start-maximized",
+        "--disable-blink-features=AutomationControlled",
+        "--disable-infobars",
+      ],
+      viewport: null,
+      ignoreDefaultArgs: ["--enable-automation"],
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+
+    throw new Error(
+      `Failed to start Chrome.\n\n` +
+        `Because this is using your real Chrome profile directly, make sure:\n` +
+        `1. Chrome is fully closed.\n` +
+        `2. No Chrome background processes are running.\n` +
+        `3. The profile path is correct.\n\n` +
+        `Chrome user data directory: ${userDataDir}\n` +
+        `Chrome profile: ${profileDirectory}\n\n` +
+        `Original error:\n${message}`
+    );
+  }
+
+  page = context.pages()[0] || (await context.newPage());
+
+  page.setDefaultTimeout(30000);
+
+  context.on("close", () => {
+    context = null;
+    page = null;
+    elementMap.clear();
+    pendingConfirmations.clear();
+  });
+
+  return (
+    `Browser started.\n\n` +
+    `Chrome user data directory: ${userDataDir}\n` +
+    `Chrome profile: ${profileDirectory}\n` +
+    `Headless: ${headless ? "true" : "false"}\n` +
+    `Supervised: ${SUPERVISED ? "true" : "false"}`
+  );
+}
+
+async function ensureBrowser(): Promise<void> {
+  if (!context) {
+    await startBrowser();
+  }
+}
+
+async function getPage(): Promise<Page> {
+  await ensureBrowser();
+
+  if (!page) {
+    throw new Error("Browser page is not available. Call browser.start first.");
+  }
+
+  return page;
+}
+
+function clearElementMap(): void {
+  elementMap.clear();
+  nextElementId = 1;
+}
+
+function checkConfirmation(
+  toolName: string,
+  args: Record<string, unknown>
+): ToolResult | null {
+  if (!SUPERVISED) {
+    return null;
+  }
+
+  if (!DANGEROUS_TOOLS.has(toolName)) {
+    return null;
+  }
+
+  const confirmId =
+    typeof args.confirm_id === "string" && args.confirm_id.trim().length > 0
+      ? args.confirm_id.trim()
+      : undefined;
+
+  if (confirmId) {
+    const pending = pendingConfirmations.get(confirmId);
+
+    if (!pending) {
+      return errorResult(
+        "Invalid or expired confirm_id. Request the action again to get a new confirmation."
+      );
+    }
+
+    if (pending.tool !== toolName) {
+      pendingConfirmations.delete(confirmId);
+
+      return errorResult(`confirm_id was created for ${pending.tool}, not ${toolName}.`);
+    }
+
+    pendingConfirmations.delete(confirmId);
+
+    return null;
+  }
+
+  const newConfirmId = randomUUID();
+
+  pendingConfirmations.set(newConfirmId, {
+    tool: toolName,
+    args,
+  });
+
+  return jsonResult({
+    status: "confirmation_required",
+    confirm_id: newConfirmId,
+    tool: toolName,
+    args,
+    message:
+      "Ask the user to approve this browser action. If approved, call the same tool again with confirm_id.",
+  });
+}
+
+async function callTool(
+  name: string,
+  args: Record<string, unknown>
+): Promise<ToolResult> {
+  const confirmation = checkConfirmation(name, args);
+
+  if (confirmation) {
+    return confirmation;
+  }
+
+  switch (name) {
+    case "browser.start":
+    case "browser.open": {
+      return textResult(await startBrowser());
+    }
+
+    case "browser.goto": {
+      const targetPage = await getPage();
+      const url = String(args.url || "");
+
+      assertAllowedUrl(url);
+
+      await targetPage.goto(url, {
+        waitUntil: "domcontentloaded",
+        timeout: 60000,
+      });
+
+      await targetPage.waitForLoadState("load").catch(() => {});
+
+      return textResult(
+        `Navigated to ${targetPage.url()}\nTitle: ${await targetPage.title()}`
+      );
+    }
+
+    case "browser.snapshot": {
+      const targetPage = await getPage();
+
+      clearElementMap();
+
+      const rawElements: any[] = await targetPage.evaluate(() => {
+        const selector = [
+          "a",
+          "button",
+          "input",
+          "textarea",
+          "select",
+          "summary",
+          "label",
+          "[role=button]",
+          "[role=link]",
+          "[role=tab]",
+          "[role=menuitem]",
+          "[role=option]",
+          "[role=switch]",
+          "[role=checkbox]",
+          "[role=radio]",
+          "[contenteditable=true]",
+        ].join(",");
+
+        const nodes = Array.from(document.querySelectorAll(selector));
+        const results: any[] = [];
+
+        function getXPath(el: Element): string {
+          if (el.id) {
+            const safeId = el.id.replace(/[^a-zA-Z0-9_-]/g, "");
+
+            if (safeId && document.getElementById(safeId) === el) {
+              return `//*[@id="${safeId}"]`;
+            }
+          }
+
+          const parts: string[] = [];
+          let current: Element | null = el;
+
+          while (current && current.nodeType === Node.ELEMENT_NODE) {
+            let index = 1;
+            let sibling = current.previousElementSibling;
+
+            while (sibling) {
+              if (sibling.nodeName === current.nodeName) {
+                index += 1;
+              }
+
+              sibling = sibling.previousElementSibling;
+            }
+
+            const tag = current.nodeName.toLowerCase();
+            parts.unshift(`${tag}[${index}]`);
+            current = current.parentElement;
+          }
+
+          return `/${parts.join("/")}`;
+        }
+
+        function isVisible(el: Element): boolean {
+          const style = window.getComputedStyle(el);
+
+          if (style.display === "none" || style.visibility === "hidden") {
+            return false;
+          }
+
+          if ((el as any).disabled === true) {
+            return false;
+          }
+
+          const rect = el.getBoundingClientRect();
+
+          if (rect.width === 0 && rect.height === 0) {
+            return false;
+          }
+
+          return true;
+        }
+
+        for (const el of nodes) {
+          if (!isVisible(el)) {
+            continue;
+          }
+
+          const tag = el.tagName.toLowerCase();
+
+          const text = ((el as HTMLElement).innerText || el.textContent || "")
+            .trim()
+            .replace(/\s+/g, " ")
+            .slice(0, 140);
+
+          const placeholder = (el as HTMLInputElement).placeholder || "";
+          const ariaLabel = el.getAttribute("aria-label") || "";
+          const role = el.getAttribute("role") || "";
+          const type = (el as HTMLInputElement).type || "";
+          const href = (el as HTMLAnchorElement).href || "";
+          const value = (el as HTMLInputElement).value || "";
+
+          results.push({
+            xpath: getXPath(el),
+            tag,
+            role,
+            text:
+              value && tag === "input"
+                ? `${text ? `${text} | ` : ""}value=${value}`.slice(0, 180)
+                : text,
+            placeholder,
+            ariaLabel,
+            type,
+            href,
+          });
+
+          if (results.length >= 250) {
+            break;
+          }
+        }
+
+        return results;
+      });
+
+      const url = targetPage.url();
+      const title = await targetPage.title();
+
+      if (rawElements.length === 0) {
+        return textResult(
+          `URL: ${url}\nTitle: ${title}\n\nNo interactive elements found.`
+        );
+      }
+
+      const lines = rawElements.map((el: any) => {
+        const id = nextElementId++;
+        elementMap.set(id, el.xpath);
+
+        const label = [
+          el.text,
+          el.ariaLabel,
+          el.placeholder,
+          el.type ? `type=${el.type}` : "",
+          el.href ? `href=${el.href}` : "",
+        ]
+          .filter(Boolean)
+          .join(" | ");
+
+        return `[${id}] <${el.tag}${el.role ? ` role=${el.role}` : ""}> ${label}`.trim();
+      });
+
+      return textResult(
+        `URL: ${url}\nTitle: ${title}\n\n${lines.join("\n")}`
+      );
+    }
+
+    case "browser.screenshot": {
+      const targetPage = await getPage();
+
+      const buffer = await targetPage.screenshot({
+        fullPage: Boolean(args.full_page),
+        type: "png",
+      });
+
+      return imageResult(
+        buffer.toString("base64"),
+        `Screenshot of ${targetPage.url()}`
+      );
+    }
+
+    case "browser.click": {
+      const targetPage = await getPage();
+      const elementId = Number(args.element_id);
+      const xpath = elementMap.get(elementId);
+
+      if (!xpath) {
+        return errorResult(
+          `Element ID ${elementId} not found. Call browser.snapshot first.`
+        );
+      }
+
+      const locator = targetPage.locator(`xpath=${xpath}`).first();
+
+      await locator.scrollIntoViewIfNeeded();
+      await locator.click({ timeout: 20000 });
+      await targetPage.waitForLoadState("domcontentloaded").catch(() => {});
+
+      return textResult(`Clicked element ${elementId}.\nURL: ${targetPage.url()}`);
+    }
+
+    case "browser.type": {
+      const targetPage = await getPage();
+      const elementId = Number(args.element_id);
+      const text = String(args.text ?? "");
+      const xpath = elementMap.get(elementId);
+
+      if (!xpath) {
+        return errorResult(
+          `Element ID ${elementId} not found. Call browser.snapshot first.`
+        );
+      }
+
+      const locator = targetPage.locator(`xpath=${xpath}`).first();
+
+      await locator.scrollIntoViewIfNeeded();
+
+      try {
+        await locator.fill(text);
+      } catch {
+        await locator.click();
+        await targetPage.keyboard.type(text);
+      }
+
+      return textResult(`Typed into element ${elementId}.`);
+    }
+
+    case "browser.press": {
+      const targetPage = await getPage();
+      const key = String(args.key || "Enter");
+
+      await targetPage.keyboard.press(key);
+
+      return textResult(`Pressed ${key}.`);
+    }
+
+    case "browser.scroll": {
+      const targetPage = await getPage();
+      const direction = String(args.direction || "down");
+      const amount = Number(args.amount || 700);
+
+      let deltaX = 0;
+      let deltaY = 0;
+
+      if (direction === "down") {
+        deltaY = amount;
+      } else if (direction === "up") {
+        deltaY = -amount;
+      } else if (direction === "right") {
+        deltaX = amount;
+      } else if (direction === "left") {
+        deltaX = -amount;
+      }
+
+      await targetPage.evaluate(
+        (delta: { x: number; y: number }) => window.scrollBy(delta.x, delta.y),
+        { x: deltaX, y: deltaY }
+      );
+
+      return textResult(`Scrolled ${direction} by ${amount} pixels.`);
+    }
+
+    case "browser.wait": {
+      const targetPage = await getPage();
+      const ms = Number(args.ms || 1000);
+
+      await targetPage.waitForTimeout(ms);
+
+      return textResult(`Waited ${ms}ms.`);
+    }
+
+    case "browser.extract": {
+      const targetPage = await getPage();
+      const mode = String(args.mode || "text");
+
+      if (mode === "title") {
+        return textResult(await targetPage.title());
+      }
+
+      if (mode === "url") {
+        return textResult(targetPage.url());
+      }
+
+      if (mode === "html") {
+        const html = await targetPage.content();
+        return textResult(html.slice(0, 50000));
+      }
+
+      if (mode === "links") {
+        const links = await targetPage.evaluate(() =>
+          Array.from(document.querySelectorAll("a"))
+            .slice(0, 200)
+            .map((a) => ({
+              text: ((a as HTMLElement).innerText || a.textContent || "")
+                .trim()
+                .slice(0, 120),
+              href: (a as HTMLAnchorElement).href,
+            }))
+        );
+
+        return jsonResult(links);
+      }
+
+      const text = await targetPage.evaluate(() =>
+        (
+          document.body && document.body.innerText
+            ? document.body.innerText
+            : document.documentElement.textContent || ""
+        ).slice(0, 20000)
+      );
+
+      return textResult(
+        `URL: ${targetPage.url()}\nTitle: ${await targetPage.title()}\n\n${text}`
+      );
+    }
+
+    case "browser.tabs": {
+      await ensureBrowser();
+
+      if (!context) {
+        return errorResult("Browser is not started.");
+      }
+
+      const action = String(args.action || "list");
+
+      if (action === "list") {
+        const pages = context.pages();
+
+        const tabs = await Promise.all(
+          pages.map(async (tab, index) => ({
+            index,
+            url: tab.url(),
+            title: await tab.title().catch(() => ""),
+          }))
+        );
+
+        return jsonResult(tabs);
+      }
+
+      if (action === "open") {
+        const url = String(args.url || "about:blank");
+
+        if (url !== "about:blank") {
+          assertAllowedUrl(url);
+        }
+
+        const newPage = await context.newPage();
+
+        if (url !== "about:blank") {
+          await newPage.goto(url, {
+            waitUntil: "domcontentloaded",
+            timeout: 60000,
+          });
+        }
+
+        page = newPage;
+
+        return textResult(`Opened new tab: ${newPage.url()}`);
+      }
+
+      if (action === "switch") {
+        const pages = context.pages();
+        const index = Number(args.index || 0);
+
+        if (!pages[index]) {
+          return errorResult(`Tab index ${index} not found.`);
+        }
+
+        page = pages[index];
+        await page.bringToFront();
+
+        return textResult(`Switched to tab ${index}: ${page.url()}`);
+      }
+
+      return errorResult("Unknown browser.tabs action. Use list, open, or switch.");
+    }
+
+    case "browser.close": {
+      if (context) {
+        await context.close();
+      }
+
+      context = null;
+      page = null;
+
+      clearElementMap();
+      pendingConfirmations.clear();
+
+      return textResult("Browser closed.");
+    }
+
+    default: {
+      return errorResult(`Unknown tool: ${name}`);
+    }
+  }
+}
+
+const server = new Server(
+  {
+    name: SERVER_NAME,
+    version: SERVER_VERSION,
+  },
+  {
+    capabilities: {
+      tools: {},
+    },
+  }
+);
+
+server.setRequestHandler(ListToolsRequestSchema, async () => {
+  return {
+    tools: TOOLS,
+  };
+});
+
+server.setRequestHandler(CallToolRequestSchema, async (request: any) => {
+  const name = String(request.params.name);
+  const args = (request.params.arguments || {}) as Record<string, unknown>;
+
+  try {
+    return await callTool(name, args);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return errorResult(message);
+  }
+});
+
+async function main(): Promise<void> {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
