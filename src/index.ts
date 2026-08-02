@@ -296,6 +296,102 @@ function getDefaultChromeUserDataDir(): string {
   return path.join(localAppData, "Google", "Chrome", "User Data");
 }
 
+// ─── Profile-clone workaround ─────────────────────────────────────────────────
+// Chrome >= v136 refuses remote debugging when --user-data-dir points at the
+// real default profile dir ("...\Chrome\User Data"). To keep using the user's
+// real profile (cookies, logins) we clone "Local State" + the profile folder
+// into a non-default dir and launch Playwright from the clone instead.
+const DEFAULT_PROFILE_DIR_RE = /[\\/]User Data$/i;
+
+const PROFILE_CLONE_SKIP_DIRS = new Set([
+  "Cache",
+  "Code Cache",
+  "GPUCache",
+  "GrShaderCache",
+  "ShaderCache",
+  "DawnGraphiteCache",
+  "DawnWebGPUCache",
+  "GraphiteDawnCache",
+  "DawnCache",
+  "Crashpad",
+  "Service Worker",
+  "Component Optimizer",
+  "OptimizationHints",
+  "Safe Browsing",
+  "Media Cache",
+]);
+
+function isRealDefaultChromeDataDir(dir: string): boolean {
+  return DEFAULT_PROFILE_DIR_RE.test(dir.replace(/[\\/]+$/, ""));
+}
+
+function copyFileIfNewer(src: string, dest: string): void {
+  try {
+    const s = fs.statSync(src);
+    if (!s.isFile()) return;
+    let need = true;
+    try {
+      const d = fs.statSync(dest);
+      need = s.mtimeMs > d.mtimeMs || s.size !== d.size;
+    } catch {
+      /* dest missing */
+    }
+    if (need) fs.copyFileSync(src, dest);
+  } catch {
+    /* locked file (Chrome open) — skip, keep stale copy */
+  }
+}
+
+async function ensureProfileClone(
+  sourceUserDataDir: string,
+  cloneDir: string,
+  profileDirectory: string
+): Promise<void> {
+  fs.mkdirSync(cloneDir, { recursive: true });
+  fs.mkdirSync(path.join(cloneDir, profileDirectory), { recursive: true });
+
+  // 1) Local State — tiny, holds the cookie-encryption key; keep it fresh
+  copyFileIfNewer(path.join(sourceUserDataDir, "Local State"), path.join(cloneDir, "Local State"));
+
+  // 2) The profile folder itself (minus cache dirs)
+  const srcProfile = path.join(sourceUserDataDir, profileDirectory);
+  if (!fs.existsSync(srcProfile)) {
+    throw new Error(`Chrome profile folder not found: ${srcProfile}`);
+  }
+  const stack: string[] = [srcProfile];
+  while (stack.length) {
+    const cur = stack.pop()!;
+    const rel = path.relative(srcProfile, cur);
+    const destDir = rel
+      ? path.join(cloneDir, profileDirectory, rel)
+      : path.join(cloneDir, profileDirectory);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      continue; // locked dir — skip
+    }
+    for (const entry of entries) {
+      if (
+        entry.name === "SingletonLock" ||
+        entry.name === "SingletonCookie" ||
+        entry.name === "SingletonSocket"
+      ) {
+        continue; // never carry instance locks into the clone
+      }
+      const srcPath = path.join(cur, entry.name);
+      const destPath = path.join(destDir, entry.name);
+      if (entry.isDirectory()) {
+        if (PROFILE_CLONE_SKIP_DIRS.has(entry.name)) continue;
+        fs.mkdirSync(destPath, { recursive: true });
+        stack.push(srcPath);
+      } else if (entry.isFile()) {
+        copyFileIfNewer(srcPath, destPath);
+      }
+    }
+  }
+}
+
 function getAllowedDomains(): string[] {
   return (process.env.ALLOWED_DOMAINS || "")
     .split(",")
@@ -364,8 +460,25 @@ async function startBrowser(): Promise<string> {
     );
   }
 
+  // Chrome >= v136 blocks remote debugging on the real default profile dir.
+  // If we're pointed at it, clone "Local State" + the profile folder into a
+  // non-default dir and launch from the clone (override with
+  // CHROME_PROFILE_CLONE_DIR).
+  let launchUserDataDir = userDataDir;
+  let cloneNote = "";
+  if (isRealDefaultChromeDataDir(userDataDir)) {
+    const cloneDir =
+      process.env.CHROME_PROFILE_CLONE_DIR &&
+      process.env.CHROME_PROFILE_CLONE_DIR.trim().length > 0
+        ? process.env.CHROME_PROFILE_CLONE_DIR.trim()
+        : path.join(process.env.USERPROFILE || "C:\\Users\\Default", "hermes-chrome-data");
+    await ensureProfileClone(userDataDir, cloneDir, profileDirectory);
+    launchUserDataDir = cloneDir;
+    cloneNote = `\n(Profile cloned to ${cloneDir} — Chrome blocks remote debugging on the real profile dir)`;
+  }
+
   try {
-    context = await chromium.launchPersistentContext(userDataDir, {
+    context = await chromium.launchPersistentContext(launchUserDataDir, {
       channel: "chrome",
       headless,
       executablePath,
@@ -406,10 +519,11 @@ async function startBrowser(): Promise<string> {
 
   return (
     `Browser started.\n\n` +
-    `Chrome user data directory: ${userDataDir}\n` +
+    `Chrome user data directory: ${launchUserDataDir}\n` +
     `Chrome profile: ${profileDirectory}\n` +
     `Headless: ${headless ? "true" : "false"}\n` +
-    `Supervised: ${SUPERVISED ? "true" : "false"}`
+    `Supervised: ${SUPERVISED ? "true" : "false"}` +
+    cloneNote
   );
 }
 
