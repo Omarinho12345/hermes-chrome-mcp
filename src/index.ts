@@ -20,7 +20,7 @@ type PendingConfirmation = {
 };
 
 const SERVER_NAME = "hermes-chrome-mcp";
-const SERVER_VERSION = "0.1.0";
+const SERVER_VERSION = "0.2.0";
 
 const SUPERVISED = process.env.SUPERVISED !== "false";
 
@@ -182,6 +182,31 @@ const TOOLS: any[] = [
         ms: {
           type: "number",
           description: "Milliseconds to wait. Default 1000.",
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    name: "browser.captcha",
+    description:
+      "Check whether the page is showing a captcha / 'confirm you are human' challenge (e.g. Discord DM verification). Never auto-solves it — a human must solve it in the browser.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      required: [],
+    },
+  },
+  {
+    name: "browser.wait_captcha_solved",
+    description:
+      "Wait until a visible captcha challenge disappears (a human solves it in the browser). Polls every second; returns as soon as it is gone or after the timeout. Use after a send was blocked by a captcha so no pending action is lost.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        timeout_ms: {
+          type: "number",
+          description: "Max milliseconds to wait. Default 120000.",
         },
       },
       required: [],
@@ -397,6 +422,133 @@ function getAllowedDomains(): string[] {
     .split(",")
     .map((domain) => domain.trim().toLowerCase())
     .filter(Boolean);
+}
+
+// ─── Captcha detection ────────────────────────────────────────────────────────
+// Discord (and other sites) gate actions behind a "confirm you're not a robot"
+// challenge. The challenge is an overlay/iframe; the pending action (e.g. a DM
+// send) only completes after a HUMAN solves it. We never auto-solve captchas —
+// we detect them, surface them to the agent/user, and can wait for the user to
+// solve them so no pending action is lost.
+const CAPTCHA_TEXT_MARKERS = [
+  "aspetta! sei un essere umano",
+  "confirm you're not a robot",
+  "confirm you are not a robot",
+  "confirm you're human",
+  "confirm you are human",
+  "are you human",
+  "i'm not a robot",
+  "im not a robot",
+  "sei un essere umano",
+  "non sei un robot",
+];
+
+async function detectCaptcha(targetPage: Page): Promise<{
+  present: boolean;
+  provider: string | null;
+  matchedText: string | null;
+  iframeSrc: string | null;
+}> {
+  return targetPage.evaluate((markers) => {
+    const lowerMarkers = markers.map((m) => m.toLowerCase());
+
+    const iframeEls = Array.from(document.querySelectorAll("iframe"));
+    const captchaIframe = iframeEls.find((f) => {
+      const src = (f.getAttribute("src") || "").toLowerCase();
+      const title = (f.getAttribute("title") || "").toLowerCase();
+      return (
+        src.includes("hcaptcha") ||
+        src.includes("arkoselabs") ||
+        src.includes("recaptcha") ||
+        title.includes("captcha") ||
+        title.includes("verifica")
+      );
+    });
+
+    const captchaEl = Array.from(
+      document.querySelectorAll(
+        "[id*='captcha' i], [class*='captcha' i], [aria-label*='captcha' i]"
+      )
+    ).find((el) => {
+      const rect = (el as HTMLElement).getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      return (
+        style.display !== "none" &&
+        style.visibility !== "hidden" &&
+        rect.width > 0 &&
+        rect.height > 0
+      );
+    });
+
+    const bodyText = (
+      document.body && document.body.innerText
+        ? document.body.innerText
+        : ""
+    ).toLowerCase();
+    const matched = lowerMarkers.find((m) => bodyText.includes(m)) || null;
+
+    let provider: string | null = null;
+    if (captchaIframe) {
+      const src = (captchaIframe.getAttribute("src") || "").toLowerCase();
+      provider = src.includes("hcaptcha")
+        ? "hcaptcha"
+        : src.includes("arkoselabs")
+          ? "arkose"
+          : src.includes("recaptcha")
+            ? "recaptcha"
+            : "unknown-iframe";
+    } else if (matched) {
+      provider = "text-challenge";
+    } else if (captchaEl) {
+      provider = "dom-challenge";
+    }
+
+    return {
+      present: Boolean(captchaIframe || captchaEl || matched),
+      provider,
+      matchedText: matched,
+      iframeSrc: captchaIframe ? captchaIframe.getAttribute("src") : null,
+    };
+  }, CAPTCHA_TEXT_MARKERS);
+}
+
+// ─── Humanized typing ─────────────────────────────────────────────────────────
+// Instant fill() is a strong automation signal for risk engines (Discord's
+// captcha triggers). Instead we click the field and emit real key events with
+// randomized per-chunk delays and occasional "thinking" pauses. Falls back to
+// fill() if the element can't take keyboard input.
+const TYPE_MIN_DELAY_MS = Number(process.env.TYPE_MIN_DELAY_MS || 40);
+const TYPE_MAX_DELAY_MS = Number(process.env.TYPE_MAX_DELAY_MS || 160);
+
+function randInt(min: number, max: number): number {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+async function humanType(
+  targetPage: Page,
+  locator: any,
+  text: string
+): Promise<void> {
+  await locator.click();
+
+  // Clear any pre-existing content first (like the old fill() semantics)
+  await targetPage.keyboard.press(
+    process.platform === "darwin" ? "Meta+a" : "Control+a"
+  );
+  await targetPage.keyboard.press("Backspace");
+
+  for (let i = 0; i < text.length; ) {
+    const chunkSize = randInt(1, 3);
+    const chunk = text.slice(i, i + chunkSize);
+    i += chunkSize;
+    await targetPage.keyboard.type(chunk, {
+      delay: randInt(TYPE_MIN_DELAY_MS, TYPE_MAX_DELAY_MS),
+    });
+    // Occasionally pause longer, like a human thinking mid-message
+    if (Math.random() < 0.06) {
+      await targetPage.waitForTimeout(randInt(120, 450));
+    }
+  }
 }
 
 function assertAllowedUrl(rawUrl: string): void {
@@ -839,10 +991,10 @@ async function callTool(
       await locator.scrollIntoViewIfNeeded();
 
       try {
-        await locator.fill(text);
+        await humanType(targetPage, locator, text);
       } catch {
-        await locator.click();
-        await targetPage.keyboard.type(text);
+        // Element can't take real keyboard input — fall back to fill()
+        await locator.fill(text);
       }
 
       return textResult(`Typed into element ${elementId}.`);
@@ -892,6 +1044,45 @@ async function callTool(
       return textResult(`Waited ${ms}ms.`);
     }
 
+    case "browser.captcha": {
+      const targetPage = await getPage();
+      return jsonResult(await detectCaptcha(targetPage));
+    }
+
+    case "browser.wait_captcha_solved": {
+      const targetPage = await getPage();
+      const timeoutMs = Math.max(1000, Number(args.timeout_ms || 120000));
+      const started = Date.now();
+
+      const initial = await detectCaptcha(targetPage);
+
+      if (!initial.present) {
+        return textResult("No captcha detected on the page.");
+      }
+
+      while (Date.now() - started < timeoutMs) {
+        await targetPage.waitForTimeout(1000);
+
+        const state = await detectCaptcha(targetPage);
+
+        if (!state.present) {
+          return textResult(
+            `Captcha solved (was ${initial.provider || "unknown"}). Elapsed: ${Math.round(
+              (Date.now() - started) / 1000
+            )}s.`
+          );
+        }
+      }
+
+      return textResult(
+        `Timed out after ${Math.round(
+          timeoutMs / 1000
+        )}s — captcha still present (${
+          initial.provider || "unknown"
+        }). A human needs to solve it in the browser.`
+      );
+    }
+
     case "browser.extract": {
       const targetPage = await getPage();
       const mode = String(args.mode || "text");
@@ -932,8 +1123,16 @@ async function callTool(
         ).slice(0, 20000)
       );
 
+      const captcha = await detectCaptcha(targetPage);
+
+      const captchaLine = captcha.present
+        ? `\n⚠️ CAPTCHA DETECTED (${captcha.provider || "unknown"}${
+            captcha.matchedText ? ` — "${captcha.matchedText}"` : ""
+          }) — a human must solve it in the browser before the pending action completes.`
+        : "\nCaptcha: none";
+
       return textResult(
-        `URL: ${targetPage.url()}\nTitle: ${await targetPage.title()}\n\n${text}`
+        `URL: ${targetPage.url()}\nTitle: ${await targetPage.title()}${captchaLine}\n\n${text}`
       );
     }
 
